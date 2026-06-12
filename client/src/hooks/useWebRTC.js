@@ -1,231 +1,240 @@
 import { useRef, useState, useCallback } from 'react';
 import { io } from 'socket.io-client';
+import { generateKey, importKey, encryptChunk, decryptChunk, hashChunk } from './useEncryption';
 
 const SIGNALING_URL = import.meta.env.VITE_SIGNALING_URL || 'http://localhost:3001';
-const CHUNK_SIZE = 64 * 1024; // 64KB — sweet spot for WebRTC data channels
-const BUFFER_THRESHOLD = 5 * 1024 * 1024; // 5MB — pause sending if buffered more than this
-
-// Google's public STUN server — helps peers discover their public IP
+const CHUNK_SIZE = 64 * 1024;
+const BUFFER_THRESHOLD = 5 * 1024 * 1024;
 const ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
 ];
 
 export function useWebRTC() {
-  // ── State (drives UI) ──────────────────────────────────────
-  const [status, setStatus]       = useState('idle');
-  // idle | waiting | connected | transferring | done | error | disconnected
-  const [progress, setProgress]   = useState(0);
-  const [speedKBs, setSpeedKBs]   = useState(0);
-  const [roomId, setRoomId]       = useState(null);
-  const [fileName, setFileName]   = useState(null);
-  const [errorMsg, setErrorMsg]   = useState(null);
+  const [status, setStatus]         = useState('idle');
+  // idle | waiting | peer-ready | transferring | done | error | disconnected
+  const [progress, setProgress]     = useState(0);
+  const [speedKBs, setSpeedKBs]     = useState(0);
+  const [roomId, setRoomId]         = useState(null);
+  const [fileName, setFileName]     = useState(null);
+  const [errorMsg, setErrorMsg]     = useState(null);
+  const [chunksSent, setChunksSent] = useState(0);   // for encryption counter
+  const [chunksTotal, setChunksTotal] = useState(0); // total expected chunks
 
-  // ── Refs (don't need to trigger re-renders) ────────────────
-  const socketRef   = useRef(null);
-  const pcRef       = useRef(null);  // RTCPeerConnection
-  const dcRef       = useRef(null);  // RTCDataChannel
-  const fileRef     = useRef(null);  // File object (sender)
-  const chunksRef   = useRef([]);    // Incoming ArrayBuffers (receiver)
-  const metaRef     = useRef(null);  // { name, size, type }
-  const bytesRxRef  = useRef(0);     // Bytes received so far
-  const startTimeRef = useRef(null); // Transfer start timestamp
-  const currentRoomRef = useRef(null); // Track roomId in callbacks
+  const socketRef       = useRef(null);
+  const pcRef           = useRef(null);
+  const dcRef           = useRef(null);
+  const cryptoKeyRef    = useRef(null);
+  const chunksRef       = useRef([]);
+  const metaRef         = useRef(null);
+  const bytesRxRef      = useRef(0);
+  const startTimeRef    = useRef(null);
+  const currentRoomRef  = useRef(null);
 
-  // ── Helpers ────────────────────────────────────────────────
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   function setError(msg) {
     setErrorMsg(msg);
     setStatus('error');
-    console.error('[WebRTC error]', msg);
+    console.error('[error]', msg);
   }
 
-  // Sleep utility for backpressure
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-  // ── Socket setup ───────────────────────────────────────────
+  // ── SOCKET ─────────────────────────────────────────────────
   function initSocket() {
-    if (socketRef.current) return socketRef.current; // reuse if exists
+    if (socketRef.current?.connected) return socketRef.current;
 
     const socket = io(SIGNALING_URL, { transports: ['websocket'] });
     socketRef.current = socket;
 
-    socket.on('connect', () => console.log('[socket] Connected:', socket.id));
-    socket.on('disconnect', () => console.log('[socket] Disconnected'));
-
+    socket.on('connect', () => console.log('[socket]', socket.id));
     socket.on('room-error', (msg) => setError(`Room error: ${msg}`));
-
     socket.on('peer-disconnected', () => {
       setStatus('disconnected');
       setErrorMsg('Peer disconnected');
       cleanup();
     });
 
-    // ── Signal handler: runs for BOTH sender and receiver ──
     socket.on('signal', async (data) => {
       const pc = pcRef.current;
       if (!pc) return;
-
       try {
         if (data.type === 'offer') {
-          // We're the receiver — respond with an answer
           await pc.setRemoteDescription(new RTCSessionDescription(data));
           const answer = await pc.createAnswer();
           await pc.setLocalDescription(answer);
           socket.emit('signal', { roomId: currentRoomRef.current, data: answer });
-
         } else if (data.type === 'answer') {
-          // We're the sender — remote confirmed
           await pc.setRemoteDescription(new RTCSessionDescription(data));
-
         } else if (data.candidate) {
-          // ICE candidate from the other peer
           await pc.addIceCandidate(new RTCIceCandidate(data));
         }
       } catch (err) {
-        setError(`Signal handling failed: ${err.message}`);
+        setError(`Signal error: ${err.message}`);
       }
     });
 
     return socket;
   }
 
-  // ── RTCPeerConnection factory ──────────────────────────────
+  // ── PEER CONNECTION ────────────────────────────────────────
   function createPeerConnection() {
     const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
     pcRef.current = pc;
 
-    // Relay ICE candidates through signaling server
     pc.onicecandidate = ({ candidate }) => {
-      if (candidate && socketRef.current) {
+      if (candidate)
         socketRef.current.emit('signal', {
           roomId: currentRoomRef.current,
           data: candidate,
         });
-      }
     };
 
     pc.oniceconnectionstatechange = () => {
-      console.log('[ICE state]', pc.iceConnectionState);
-      if (pc.iceConnectionState === 'failed') {
-        setError('ICE connection failed — peers may be behind incompatible NATs');
-      }
-    };
-
-    pc.onconnectionstatechange = () => {
-      console.log('[PC state]', pc.connectionState);
+      if (pc.iceConnectionState === 'failed')
+        setError('ICE connection failed');
     };
 
     return pc;
   }
 
-  // ── DATA CHANNEL: Sender side ──────────────────────────────
+  // ── SENDER: data channel ───────────────────────────────────
   function setupSenderChannel(dc) {
+    // Channel opens after WebRTC handshake completes
     dc.onopen = () => {
-      console.log('[dc] Data channel open — starting transfer');
-      setStatus('connected');
-      sendFile();
+      console.log('[dc] Open — peer is connected and ready');
+      setStatus('peer-ready'); // ← NEW: peer connected, waiting for file pick
     };
-    dc.onerror = (e) => setError(`Data channel error: ${e.message}`);
-    dc.onclose = () => console.log('[dc] Data channel closed');
+    dc.onerror = (e) => setError(`DC error: ${e.message}`);
   }
 
-  // ── DATA CHANNEL: Receiver side ───────────────────────────
-  function setupReceiverChannel(dc) {
-    dc.binaryType = 'arraybuffer';
+  // ── SENDER: send file ──────────────────────────────────────
+  async function sendFile(file) {
+    const dc  = dcRef.current;
+    const key = cryptoKeyRef.current;
+    if (!dc || !key) return;
 
-    dc.onmessage = ({ data }) => {
-      if (typeof data === 'string') {
-        const msg = JSON.parse(data);
-
-        if (msg.type === 'meta') {
-          // First message — file metadata
-          metaRef.current = msg.meta;
-          chunksRef.current = [];
-          bytesRxRef.current = 0;
-          startTimeRef.current = Date.now();
-          setFileName(msg.meta.name);
-          setStatus('transferring');
-          console.log('[rx] Receiving:', msg.meta.name, msg.meta.size, 'bytes');
-
-        } else if (msg.type === 'done') {
-          // All chunks received — assemble and download
-          assembleAndDownload();
-        }
-      } else {
-        // Binary chunk
-        chunksRef.current.push(data);
-        bytesRxRef.current += data.byteLength;
-
-        const elapsed = (Date.now() - startTimeRef.current) / 1000 || 0.001;
-        const pct = Math.round((bytesRxRef.current / metaRef.current.size) * 100);
-        const kbs = Math.round(bytesRxRef.current / elapsed / 1024);
-
-        setProgress(pct);
-        setSpeedKBs(kbs);
-      }
-    };
-
-    dc.onerror = (e) => setError(`Data channel error: ${e.message}`);
-  }
-
-  // ── SEND FILE ──────────────────────────────────────────────
-  async function sendFile() {
-    const file = fileRef.current;
-    const dc = dcRef.current;
-    if (!file || !dc) return;
-
+    setFileName(file.name);
     setStatus('transferring');
     startTimeRef.current = Date.now();
 
-    // 1. Send metadata first
+    // Calculate total chunks upfront for the counter
+    const total = Math.ceil(file.size / CHUNK_SIZE);
+    setChunksTotal(total);
+    setChunksSent(0);
+
+    // Send metadata
     dc.send(JSON.stringify({
       type: 'meta',
       meta: { name: file.name, size: file.size, type: file.type },
     }));
 
-    // 2. Slice and send chunks
     let offset = 0;
+    let chunkIndex = 0;
+
     while (offset < file.size) {
-      const slice = file.slice(offset, offset + CHUNK_SIZE);
-      const buffer = await slice.arrayBuffer();
+      const slice     = file.slice(offset, offset + CHUNK_SIZE);
+      const raw       = await slice.arrayBuffer();
+      const hash      = await hashChunk(raw);
+      const encrypted = await encryptChunk(key, raw);
 
-      // Backpressure: if WebRTC buffer is full, wait
-      while (dc.bufferedAmount > BUFFER_THRESHOLD) {
-        await sleep(50);
-      }
+      while (dc.bufferedAmount > BUFFER_THRESHOLD) await sleep(50);
 
-      dc.send(buffer);
-      offset += buffer.byteLength;
+      dc.send(JSON.stringify({ type: 'chunk-hash', index: chunkIndex, hash }));
+      dc.send(encrypted);
 
+      offset += raw.byteLength;
+      chunkIndex++;
+
+      // Update chunk counter + progress
+      setChunksSent(chunkIndex);
       const elapsed = (Date.now() - startTimeRef.current) / 1000 || 0.001;
       setProgress(Math.round((offset / file.size) * 100));
       setSpeedKBs(Math.round(offset / elapsed / 1024));
     }
 
-    // 3. Signal completion
-    dc.send(JSON.stringify({ type: 'done' }));
+    dc.send(JSON.stringify({ type: 'done', totalChunks: chunkIndex }));
     setStatus('done');
-    console.log('[tx] Transfer complete');
+    console.log('[tx] Done:', chunkIndex, 'chunks');
   }
 
-  // ── ASSEMBLE FILE ──────────────────────────────────────────
+  // ── RECEIVER: data channel ─────────────────────────────────
+  function setupReceiverChannel(dc) {
+    dc.binaryType = 'arraybuffer';
+
+    let expectedHash  = null;
+    let expectedIndex = null;
+
+    dc.onmessage = async ({ data }) => {
+      if (typeof data === 'string') {
+        const msg = JSON.parse(data);
+
+        if (msg.type === 'meta') {
+          metaRef.current    = msg.meta;
+          chunksRef.current  = [];
+          bytesRxRef.current = 0;
+          startTimeRef.current = Date.now();
+          const total = Math.ceil(msg.meta.size / CHUNK_SIZE);
+          setChunksTotal(total);
+          setChunksSent(0);
+          setFileName(msg.meta.name);
+          setStatus('transferring');
+
+        } else if (msg.type === 'chunk-hash') {
+          expectedHash  = msg.hash;
+          expectedIndex = msg.index;
+
+        } else if (msg.type === 'done') {
+          assembleAndDownload();
+        }
+
+      } else {
+        const key = cryptoKeyRef.current;
+        let decrypted;
+        try {
+          decrypted = await decryptChunk(key, data);
+        } catch (err) {
+          setError(`Decryption failed on chunk ${expectedIndex}`);
+          return;
+        }
+
+        const actualHash = await hashChunk(decrypted);
+        if (actualHash !== expectedHash) {
+          setError(`Hash mismatch on chunk ${expectedIndex} — data corrupted`);
+          return;
+        }
+
+        chunksRef.current.push(decrypted);
+        bytesRxRef.current += decrypted.byteLength;
+
+        // Update counter for receiver too
+        setChunksSent((n) => n + 1);
+        const elapsed = (Date.now() - startTimeRef.current) / 1000 || 0.001;
+        setProgress(Math.round((bytesRxRef.current / metaRef.current.size) * 100));
+        setSpeedKBs(Math.round(bytesRxRef.current / elapsed / 1024));
+
+        expectedHash  = null;
+        expectedIndex = null;
+      }
+    };
+
+    dc.onerror = (e) => setError(`DC error: ${e.message}`);
+  }
+
+  // ── ASSEMBLE + DOWNLOAD ────────────────────────────────────
   function assembleAndDownload() {
     const { name, type } = metaRef.current;
     const blob = new Blob(chunksRef.current, { type });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = name;
+    const url  = URL.createObjectURL(blob);
+    const a    = document.createElement('a');
+    a.href = url; a.download = name;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
+    setProgress(100);
     setStatus('done');
-    console.log('[rx] File downloaded:', name);
   }
 
-  // ── CLEANUP ────────────────────────────────────────────────
   function cleanup() {
     dcRef.current?.close();
     pcRef.current?.close();
@@ -234,9 +243,11 @@ export function useWebRTC() {
   }
 
   // ── PUBLIC: Create room (Sender) ───────────────────────────
-  const createRoom = useCallback((file) => {
-    fileRef.current = file;
-    setFileName(file.name);
+  // No file argument — file is picked after peer joins
+  const createRoom = useCallback(async () => {
+    const { key, b64 } = await generateKey();
+    cryptoKeyRef.current = key;
+    window.location.hash = `key=${b64}`;
 
     const socket = initSocket();
     socket.emit('create-room');
@@ -245,57 +256,66 @@ export function useWebRTC() {
       setRoomId(id);
       currentRoomRef.current = id;
       setStatus('waiting');
-      console.log('[room] Created:', id);
 
       const pc = createPeerConnection();
-
-      // Create data channel (sender always creates it)
-      const dc = pc.createDataChannel('file-transfer', {
-        ordered: true, // guarantee chunk order
-      });
+      const dc = pc.createDataChannel('file-transfer', { ordered: true });
       dcRef.current = dc;
       setupSenderChannel(dc);
 
-      // Wait for receiver to join, then create offer
       socket.once('peer-joined', async () => {
         console.log('[room] Peer joined — creating offer');
-        setStatus('connected');
         try {
           const offer = await pc.createOffer();
           await pc.setLocalDescription(offer);
           socket.emit('signal', { roomId: id, data: offer });
         } catch (err) {
-          setError(`Failed to create offer: ${err.message}`);
+          setError(`Offer failed: ${err.message}`);
         }
       });
     });
   }, []);
 
   // ── PUBLIC: Join room (Receiver) ───────────────────────────
-  const joinRoom = useCallback((id) => {
+  const joinRoom = useCallback(async (id) => {
     currentRoomRef.current = id;
     setRoomId(id);
 
-    const socket = initSocket();
-    const pc = createPeerConnection();
+    const hash   = window.location.hash;
+    const keyB64 = hash.match(/key=([^&]+)/)?.[1];
+    if (!keyB64) { setError('No encryption key in URL — copy the full link'); return; }
 
-    // Receiver: wait for data channel to be opened by sender
+    try {
+      cryptoKeyRef.current = await importKey(keyB64);
+    } catch (err) {
+      setError(`Invalid key: ${err.message}`); return;
+    }
+
+    const socket = initSocket();
+    const pc     = createPeerConnection();
+
     pc.ondatachannel = ({ channel }) => {
       channel.binaryType = 'arraybuffer';
       dcRef.current = channel;
       setupReceiverChannel(channel);
-      setStatus('connected');
+      setStatus('peer-ready'); // ← receiver also hits peer-ready when channel opens
     };
 
     socket.emit('join-room', id);
     socket.once('room-joined', () => {
-      console.log('[room] Joined:', id);
       setStatus('waiting');
+      console.log('[room] Joined:', id);
     });
   }, []);
 
+  // ── PUBLIC: Start transfer (Sender calls after picking file) ──
+  const startTransfer = useCallback((file) => {
+    sendFile(file);
+  }, []);
+
   return {
-    status, progress, speedKBs, roomId, fileName, errorMsg,
-    createRoom, joinRoom,
+    status, progress, speedKBs,
+    roomId, fileName, errorMsg,
+    chunksSent, chunksTotal,
+    createRoom, joinRoom, startTransfer,
   };
 }

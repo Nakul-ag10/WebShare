@@ -22,7 +22,7 @@ io.on('connection', (socket) => {
     rooms.set(roomId, new Set([socket.id]));
     socket.join(roomId);
     socket.emit('room-created', roomId);
-    console.log(`[room] Created: ${roomId}`);
+    console.log(`[room] Created: ${roomId} | room size: ${rooms.get(roomId).size}`);
   });
 
   // ── JOIN ROOM ─────────────────────────────────────────────
@@ -33,7 +33,7 @@ io.on('connection', (socket) => {
     }
     const room = rooms.get(roomId);
     if (room.size >= 2) {
-      socket.emit('room-error', 'Room is full');
+      socket.emit('message', 'Room is full');
       return;
     }
     room.add(socket.id);
