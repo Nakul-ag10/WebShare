@@ -9,4 +9,8 @@ export default defineConfig({
     // This makes /room/abc123 serve index.html (SPA routing)
     historyApiFallback: true,
   },
+  build: {
+    outDir: 'dist',
+    sourcemap: false,
+  },
 })
